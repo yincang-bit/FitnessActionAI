@@ -1,0 +1,49 @@
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE/editor config
+.idea/
+.vscode/
+.claude/
+
+# Local logs and generated outputs
+logs/
+runs/
+outputs/
+eval_results/
+comparison_results*/
+
+# Large datasets and extracted features
+extracted_features/
+数据处理/
+数据集压缩包/
+毕业设计相关文件/
+
+# Model weights and checkpoints
+*.pt
+*.pth
+*.onnx
+*.engine
+*.ckpt
+
+# Video/media artifacts
+test/*.mp4
+*.avi
+*.mov
+*.mkv
+
+# OS files
+.DS_Store
+Thumbs.db

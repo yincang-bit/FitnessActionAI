@@ -1,0 +1,18 @@
+'Normal' type=<WD_STYLE_TYPE.PARAGRAPH: 1>
+'Heading 1' type=<WD_STYLE_TYPE.PARAGRAPH: 1>
+'Heading 3' type=<WD_STYLE_TYPE.PARAGRAPH: 1>
+'Body Text Indent 2' type=<WD_STYLE_TYPE.PARAGRAPH: 1>
+=== Normal ===
+font.name=Calibri size=133350
+eastAsia=None ascii=Calibri
+
+=== Heading 1 ===
+font.name=None size=228600
+outlineLvl=0
+
+=== Heading 3 ===
+font.name=None size=203200
+outlineLvl=2
+
+=== Body Text Indent 2 ===
+font.name=None size=177800
