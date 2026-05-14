@@ -1,5 +1,6 @@
 import sys
 import os
+import time
 import cv2
 import numpy as np
 import torch
@@ -11,8 +12,9 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout,
                                QHBoxLayout, QWidget, QPushButton,
                                QTableWidget, QTableWidgetItem, QHeaderView,
                                QFileDialog, QProgressBar)
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QObject, QLocale
 from PySide6.QtGui import QImage, QPixmap, QFont, QColor
+from PySide6.QtTextToSpeech import QTextToSpeech
 
 
 # ==========================================
@@ -36,7 +38,115 @@ class ExerciseMetrics:
 
 
 # ==========================================
-# 2. 动作评估逻辑
+# 2. 语音播报模块
+# ==========================================
+class VoiceAnnouncer(QObject):
+    """异步语音播报器，使用系统内置 TTS（Windows SAPI5）。
+
+    三级优先级 + 同优先级不打断：
+      p=2  纠错 —— 打断 p<2 的消息；但如果正在说纠错，只更新队列不打断
+      p=1  计数/动作 —— 正常排队
+      p=0  空闲才说 —— 未使用
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._tts = QTextToSpeech()
+        self._queue = []              # list of (text, priority)
+        self._speaking = False
+        self._current_priority = 0
+        self.enabled = True
+        self._last_spoken = {}
+        self._last_action = ""
+        self._last_rep_num = 0
+
+        for voice in self._tts.availableVoices():
+            locale = voice.locale()
+            if locale.language() == QLocale.Language.Chinese:
+                self._tts.setVoice(voice)
+                break
+
+        self._tts.setRate(-0.1)
+        self._tts.setVolume(1.0)
+        self._tts.stateChanged.connect(self._on_state_changed)
+
+    def enqueue(self, text, priority=1):
+        if not self.enabled or not text:
+            return
+        now = time.time()
+        last = self._last_spoken.get(text, 0)
+        if now - last < 3.0:
+            return
+        self._last_spoken[text] = now
+
+        if priority == 2:
+            if self._speaking and self._current_priority >= 2:
+                # 正在说纠错，不要打断，但把队列里待播的换成最新的纠错
+                self._queue = [(text, priority)]
+                return
+            # 打断低优先级，清空队列，立即说
+            self._queue.clear()
+            try:
+                self._tts.stop()
+            except Exception:
+                pass
+            self._speaking = False
+            self._current_priority = 0
+        elif priority == 0:
+            if self._queue or self._speaking:
+                return
+
+        self._queue.append((text, priority))
+        self._process()
+
+    def announce_correction(self, text):
+        self.enqueue(text, priority=2)
+
+    def announce_rep(self, rep_num, quality):
+        if rep_num == self._last_rep_num:
+            return
+        self._last_rep_num = rep_num
+        self.enqueue(f"第{rep_num}个，质量{quality}分", priority=1)
+
+    def announce_action(self, action_name):
+        if action_name and action_name != self._last_action:
+            self._last_action = action_name
+            self.enqueue(f"检测到{action_name}", priority=1)
+
+    def reset_action(self):
+        self._last_action = ""
+
+    def _process(self):
+        if self._speaking or not self._queue:
+            return
+        text, pri = self._queue.pop(0)
+        self._speaking = True
+        self._current_priority = pri
+        try:
+            self._tts.say(text)
+        except Exception:
+            self._speaking = False
+            self._current_priority = 0
+            self._process()
+
+    def _on_state_changed(self, state):
+        if state == QTextToSpeech.State.Ready:
+            self._speaking = False
+            self._current_priority = 0
+            self._process()
+
+    def shutdown(self):
+        try:
+            self._tts.stop()
+        except Exception:
+            pass
+        self._queue.clear()
+        self._speaking = False
+        self._current_priority = 0
+
+
+# ==========================================
+# 3. 动作评估逻辑
 # ==========================================
 def calculate_angle(a, b, c):
     a, b, c = np.array(a), np.array(b), np.array(c)
@@ -205,16 +315,16 @@ class SquatAnalyzer:
 
     def _calc_quality(self):
         # 移除了像素级「膝超脚尖」指标（不同分辨率/角度不可比）
-        PERFECT, MIN_OK = 95, 150
+        PERFECT, MIN_OK = 80, 140
         worst_depth = max(self.min_knee_R, self.min_knee_L)
         if worst_depth <= PERFECT: depth_s = 100
         elif worst_depth >= MIN_OK: depth_s = 0
         else: depth_s = (MIN_OK - worst_depth) / (MIN_OK - PERFECT) * 100
 
         knee_diff = abs(self.min_knee_R - self.min_knee_L)
-        if knee_diff <= 20:   sym_s = 100
-        elif knee_diff >= 45: sym_s = 0
-        else:                 sym_s = (45 - knee_diff) / 25 * 100
+        if knee_diff <= 15:   sym_s = 100
+        elif knee_diff >= 35: sym_s = 0
+        else:                 sym_s = (35 - knee_diff) / 20 * 100
 
         return int(0.6 * depth_s + 0.4 * sym_s)
 
@@ -447,11 +557,13 @@ class PushupAnalyzer:
 
 # ── 引体向上分析器 ──────────────────────────────
 class PullupAnalyzer:
-    """引体向上质量分析 — 5指标：R/L肘角、下巴过杠、摆动、底部伸展"""
+    """引体向上计数 + 质量 — 肘角直臂↔屈臂，宽阈值不丢计"""
+
+    # 固定宽松阈值：确认是引体后，只需检测手臂从直变弯再变直
+    PULL_THRESH = 135   # 肘角 < 135° 进入屈臂（上拉）
+    LOWER_THRESH = 145  # 肘角 > 145° 回到直臂（下放），计一次
 
     def __init__(self):
-        self._chin_smooth = deque(maxlen=5)
-        self._elbow_smooth = deque(maxlen=5)
         self.reset()
 
     def reset(self):
@@ -459,19 +571,13 @@ class PullupAnalyzer:
         self.count = 0
         self.rep_history = []
         self.min_elbow_R = 180; self.min_elbow_L = 180
-        self.max_chin_clear = -999
         self.hip_x_vals = []
         self._state_frames = 0
         self._last_kpts = None
         self._stale = {}
-        self._chin_smooth.clear()
-        self._elbow_smooth.clear()
 
     def update(self, kpts_xy, kpts_conf):
-        DEBOUNCE = 3
-        UP_CHIN_THRESH = -30
-        DOWN_ELBOW_THRESH = 140
-        PERFECT_CHIN = 0
+        DEBOUNCE = 2
 
         def get(idx):
             if kpts_conf[idx] < 0.5:
@@ -484,7 +590,7 @@ class PullupAnalyzer:
 
         r_sho, r_elb, r_wri = get(6), get(8), get(10)
         l_sho, l_elb, l_wri = get(5), get(7), get(9)
-        nose = get(0); r_hip = get(12)
+        r_hip = get(12)
 
         if self._last_kpts is None:
             self._last_kpts = kpts_xy.copy()
@@ -494,14 +600,6 @@ class PullupAnalyzer:
         avg_elbow = (elbow_R + elbow_L) / 2
         elbow_sym = abs(elbow_R - elbow_L)
 
-        chin_clear = (nose[1] - r_wri[1]) if (nose is not None and r_wri is not None) else -50
-
-        # 平滑下巴间隙和肘角（引体向上关键点尤其容易抖动）
-        self._chin_smooth.append(chin_clear)
-        self._elbow_smooth.append(avg_elbow)
-        smooth_chin = float(np.mean(self._chin_smooth)) if self._chin_smooth else chin_clear
-        smooth_elbow = float(np.mean(self._elbow_smooth)) if self._elbow_smooth else avg_elbow
-
         if r_hip is not None:
             self.hip_x_vals.append(r_hip[0])
             if len(self.hip_x_vals) > 150: self.hip_x_vals.pop(0)
@@ -509,25 +607,23 @@ class PullupAnalyzer:
 
         self._last_kpts = kpts_xy.copy()
 
-        # ── 状态机（平滑值决策）──
+        # ── 状态机 ──
         rep_done = False
 
-        if self.state == "down" and smooth_chin > UP_CHIN_THRESH:
+        if self.state == "down" and avg_elbow < self.PULL_THRESH:
             self._state_frames += 1
             if self._state_frames >= DEBOUNCE:
                 self.state = "up"
                 self._state_frames = 0
                 self.min_elbow_R = elbow_R; self.min_elbow_L = elbow_L
-                self.max_chin_clear = chin_clear
         elif self.state == "down":
             self._state_frames = 0
 
         if self.state == "up":
             if elbow_R < self.min_elbow_R: self.min_elbow_R = elbow_R
             if elbow_L < self.min_elbow_L: self.min_elbow_L = elbow_L
-            if chin_clear > self.max_chin_clear: self.max_chin_clear = chin_clear
 
-            if smooth_elbow > DOWN_ELBOW_THRESH:
+            if avg_elbow > self.LOWER_THRESH:
                 self._state_frames += 1
                 if self._state_frames >= DEBOUNCE:
                     self.state = "down"
@@ -543,25 +639,17 @@ class PullupAnalyzer:
 
         # ── 纠错 ──
         if self.state == "down" and not rep_done:
-            if avg_elbow < 130:
-                main_fb = "手臂未完全伸展，放到底"
-                fb_level = "correction"
-            else:
-                main_fb = "准备上拉"
-                fb_level = "good"
+            main_fb = "准备上拉"
+            fb_level = "good"
         elif self.state == "up":
-            if chin_clear <= PERFECT_CHIN:
-                gap = int(PERFECT_CHIN - chin_clear)
-                main_fb = f"下巴未过杠！再拉高{gap}px (当前差{int(-chin_clear)}px)"
-                fb_level = "correction"
-            elif sway > 20:
+            if sway > 20:
                 main_fb = "身体摆动过大，控制核心"
                 fb_level = "warning"
             elif elbow_sym > 15:
                 main_fb = f"左右不平衡 ({int(elbow_sym)}°差)"
                 fb_level = "warning"
             else:
-                main_fb = f"下巴过杠 ({int(chin_clear)}px)"
+                main_fb = f"肘角 {int(avg_elbow)}°"
                 fb_level = "good"
         else:
             q = self.rep_history[-1]["quality"] if self.rep_history else 0
@@ -569,15 +657,15 @@ class PullupAnalyzer:
                 main_fb = f"完美！质量分 {q}/100"
                 fb_level = "good"
             elif q >= 60:
-                main_fb = f"还行，拉高不足 (质量分{q})"
+                main_fb = f"还行 (质量分{q})"
                 fb_level = "warning"
             else:
-                main_fb = f"需改善！下巴未过杠 (质量分{q})"
+                main_fb = f"需改善！幅度不足 (质量分{q})"
                 fb_level = "correction"
 
         return ExerciseMetrics(
             count=self.count, phase=self.state, primary_angle=avg_elbow,
-            angle_dict={"R_肘": elbow_R, "L_肘": elbow_L, "下巴间隙": chin_clear, "摇摆": sway},
+            angle_dict={"R_肘": elbow_R, "L_肘": elbow_L, "摇摆": sway},
             symmetry_score=max(0, 100 - elbow_sym * 5),
             quality_score=self.rep_history[-1]["quality"] if self.rep_history else 0,
             feedback_msg=main_fb, feedback_level=fb_level,
@@ -602,19 +690,19 @@ class PullupAnalyzer:
         if worst_elbow <= PERFECT_ELBOW: rom_s = 100
         elif worst_elbow >= MIN_OK_ELBOW: rom_s = 0
         else: rom_s = (MIN_OK_ELBOW - worst_elbow) / (MIN_OK_ELBOW - PERFECT_ELBOW) * 100
-        chin_s = 100 if self.max_chin_clear >= 10 else 0 if self.max_chin_clear <= -40 else (self.max_chin_clear + 40) / 50 * 100
         diff = abs(self.min_elbow_R - self.min_elbow_L)
         if diff <= 15: sym_s = 100
         elif diff >= 40: sym_s = 0
         else: sym_s = (40 - diff) / 25 * 100
         sway = np.std(self.hip_x_vals) if len(self.hip_x_vals) > 3 else 0
         sway_s = 100 if sway <= 15 else 0 if sway >= 70 else (70 - sway) / 55 * 100
-        return int(0.35 * rom_s + 0.30 * chin_s + 0.20 * sym_s + 0.15 * sway_s)
+        return int(0.70 * rom_s + 0.15 * sym_s + 0.15 * sway_s)
 
 
 # ── 仰卧起坐分析器 ──────────────────────────────
 class SitupAnalyzer:
-    """仰卧起坐质量分析 — 4指标：躯干角、R/L肩高对称、膝关节稳定度"""
+    """仰卧起坐计数 + 质量 — 相对变化检测，不依赖绝对值"""
+    MIN_DELTA = 15
 
     def __init__(self):
         self._torso_smooth = deque(maxlen=5)
@@ -624,8 +712,9 @@ class SitupAnalyzer:
         self.state = "down"
         self.count = 0
         self.rep_history = []
-        self.min_torso = 180
-        self.max_torso = 0
+        self._peak = 0
+        self._valley = 180
+        self._rom = 45
         self.shoulder_diff_max = 0
         self.knee_angles = []
         self._state_frames = 0
@@ -634,10 +723,7 @@ class SitupAnalyzer:
         self._torso_smooth.clear()
 
     def update(self, kpts_xy, kpts_conf):
-        DEBOUNCE = 3
-        UP_TORSO_THRESH = 95
-        DOWN_TORSO_THRESH = 125
-        PERFECT_UP = 75
+        DEBOUNCE = 2
 
         def get(idx):
             if kpts_conf[idx] < 0.5:
@@ -655,7 +741,6 @@ class SitupAnalyzer:
             self._last_kpts = kpts_xy.copy()
 
         torso = calculate_angle(r_sho, r_hip, r_knee) if all(x is not None for x in [r_sho, r_hip, r_knee]) else 90
-        # 滑动窗口平滑
         self._torso_smooth.append(torso)
         smooth_torso = float(np.mean(self._torso_smooth)) if self._torso_smooth else torso
 
@@ -667,57 +752,60 @@ class SitupAnalyzer:
 
         self._last_kpts = kpts_xy.copy()
 
-        # ── 状态机 ──
+        # ── 状态机（相对变化）──
         rep_done = False
+        HYST = 5  # 迟滞，防抖动导致 debounce 重置
 
-        if self.state == "down" and smooth_torso < UP_TORSO_THRESH:
-            self._state_frames += 1
-            if self._state_frames >= DEBOUNCE:
-                self.state = "up"
+        if self.state == "down":
+            if smooth_torso > self._peak:
+                self._peak = smooth_torso
+            if self._peak - smooth_torso >= self.MIN_DELTA:
+                self._state_frames += 1
+                if self._state_frames >= DEBOUNCE:
+                    self.state = "up"
+                    self._state_frames = 0
+                    self._valley = torso
+                    self.shoulder_diff_max = sh_diff
+            elif self._peak - smooth_torso < self.MIN_DELTA - HYST:
                 self._state_frames = 0
-                self.min_torso = torso
-                self.shoulder_diff_max = sh_diff
-        elif self.state == "down":
-            self._state_frames = 0
 
         if self.state == "up":
-            if torso < self.min_torso: self.min_torso = torso
-            if sh_diff > self.shoulder_diff_max: self.shoulder_diff_max = sh_diff
+            if torso < self._valley:
+                self._valley = torso
+            if sh_diff > self.shoulder_diff_max:
+                self.shoulder_diff_max = sh_diff
 
-            if smooth_torso > DOWN_TORSO_THRESH:
+            if smooth_torso - self._valley >= self.MIN_DELTA:
                 self._state_frames += 1
                 if self._state_frames >= DEBOUNCE:
                     self.state = "down"
                     self._state_frames = 0
                     self.count += 1
                     rep_done = True
+                    self._rom = self._peak - self._valley
+                    self._peak = smooth_torso
                     quality = self._calc_quality()
                     self.rep_history.append({"rep": self.count, "quality": quality})
                     if len(self.rep_history) > 50: self.rep_history.pop(0)
                     self.knee_angles = []
-            else:
+            elif smooth_torso - self._valley < self.MIN_DELTA - HYST:
                 self._state_frames = 0
 
         # ── 纠错 ──
+        delta = self._peak - self._valley if self._peak > 0 else 0
         if self.state == "down" and not rep_done:
-            if torso < 125:
-                main_fb = "背部未完全贴地"
+            if delta > 0 and smooth_torso < self._peak - 5:
+                main_fb = "继续躺平"
                 fb_level = "warning"
             else:
                 main_fb = "准备起身"
                 fb_level = "good"
         elif self.state == "up":
-            if torso > PERFECT_UP:
-                main_fb = f"起身不足！目标≤{PERFECT_UP}° (当前{int(torso)}°)"
-                fb_level = "correction"
-            elif sh_diff > 25:
-                main_fb = "肩膀歪斜！保持身体正中"
-                fb_level = "correction"
-            elif knee_var > 150:
-                main_fb = "膝盖不稳定，双脚踩实"
+            if delta < self.MIN_DELTA * 2:
+                main_fb = f"幅度偏小 (变化{int(delta)}°)，再起一点！"
                 fb_level = "warning"
             else:
-                main_fb = f"幅度良好 ({int(torso)}°)"
+                main_fb = f"幅度良好 (变化{int(delta)}°)"
                 fb_level = "good"
         else:
             q = self.rep_history[-1]["quality"] if self.rep_history else 0
@@ -728,7 +816,7 @@ class SitupAnalyzer:
                 main_fb = f"还行，起身幅度不足 (质量分{q})"
                 fb_level = "warning"
             else:
-                main_fb = f"需改善！目标起身≤{PERFECT_UP}° (质量分{q})"
+                main_fb = f"需改善！起身幅度不足 (质量分{q})"
                 fb_level = "correction"
 
         return ExerciseMetrics(
@@ -744,18 +832,20 @@ class SitupAnalyzer:
 
     def finalize(self):
         """视频结束时强制完成进行中的动作"""
-        if self.state == "up" and self._state_frames > 0:
+        # ROM 足够即视为一次有效动作，不依赖 debounce（防止最后一帧抖动导致漏计）
+        if self.state == "up" and self._peak - self._valley >= self.MIN_DELTA:
             self.state = "down"
             self._state_frames = 0
             self.count += 1
+            self._rom = self._peak - self._valley
             quality = self._calc_quality()
             self.rep_history.append({"rep": self.count, "quality": quality})
             return {"rep": self.count, "quality": quality}
         return None
 
     def _calc_quality(self):
-        PERFECT_RANGE, MIN_OK_RANGE = 70, 30
-        range_deg = self.max_torso - self.min_torso if self.max_torso > 0 else 60
+        PERFECT_RANGE, MIN_OK_RANGE = 45, 8
+        range_deg = self._rom
         if range_deg >= PERFECT_RANGE: rom_s = 100
         elif range_deg <= MIN_OK_RANGE: rom_s = 0
         else: rom_s = (range_deg - MIN_OK_RANGE) / (PERFECT_RANGE - MIN_OK_RANGE) * 100
@@ -963,6 +1053,22 @@ class VideoThread(QThread):
 
         return frame
 
+    def _check_person_size(self, frame, kpts_xy):
+        """检测人物在画面中的占比，返回警告文本（空=正常）"""
+        if kpts_xy is None or len(kpts_xy) < 5:
+            return ""
+        fh, fw = frame.shape[:2]
+        visible = kpts_xy[(kpts_xy[:, 0] > 0) & (kpts_xy[:, 1] > 0)]
+        if len(visible) < 5:
+            return ""
+        person_h = visible[:, 1].max() - visible[:, 1].min()
+        if person_h / fh < 0.25:
+            cv2.rectangle(frame, (0, 0), (fw, 42), (0, 0, 255), -1)
+            cv2.putText(frame, "Please move closer / 人物过小，请靠近摄像头",
+                        (fw // 20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            return "人物过小，请靠近摄像头"
+        return ""
+
     def run(self):
         import time as _time
         cap = None
@@ -1017,12 +1123,16 @@ class VideoThread(QThread):
 
                 results = self.yolo_model(frame, verbose=False)
                 annotated = frame.copy()
+                kpts_xy_raw, kpts_conf_raw = None, None
                 if results[0].keypoints is not None and len(results[0].keypoints.xy) > 0:
                     kpts_xy_raw = results[0].keypoints.xy[0].cpu().numpy()
                     kpts_conf_raw = results[0].keypoints.conf[0].cpu().numpy()
                     annotated = self._draw_smooth_skeleton(annotated, kpts_xy_raw, kpts_conf_raw)
                 else:
                     self._smoothed_kpts_xy = None  # 人体丢失，重置平滑器
+
+                # 人物尺寸检测
+                size_warning = self._check_person_size(annotated, kpts_xy_raw)
 
                 if self.is_monitoring:
                     if results[0].keypoints is not None and len(results[0].keypoints.xy) > 0:
@@ -1037,13 +1147,14 @@ class VideoThread(QThread):
                             self._last_valid_kpts_xy = kpts_xy.copy()
                             self._last_valid_kpts_conf = kpts_conf.copy()
 
-                        if len(kpts_xy) > 16:
+                        if len(kpts_xy) > 16 and not size_warning:
                             metrics = self._run_analyzer(kpts_xy, kpts_conf)
                             if metrics:
                                 self.update_metrics.emit(metrics.__dict__)
 
-                    status = f"AI 实时识别: {self.current_action}" if len(self.frames_buffer) >= 100 \
+                    base_status = f"AI 实时识别: {self.current_action}" if len(self.frames_buffer) >= 100 \
                         else f"正在捕获动作... ({len(self.frames_buffer)}/100 帧)"
+                    status = f"{base_status} | ⚠ {size_warning}" if size_warning else base_status
                     self.update_action.emit(status)
                 else:
                     self.update_action.emit("⏸ 待机中 — 站到镜头前并点击「开始分析」")
@@ -1088,6 +1199,7 @@ class VideoThread(QThread):
                         kpts_xy = results[0].keypoints.xy[0].cpu().numpy()
                         kpts_conf = results[0].keypoints.conf[0].cpu().numpy()
                         annotated = self._draw_smooth_skeleton(annotated, kpts_xy, kpts_conf)
+                        self._check_person_size(annotated, kpts_xy)
                     else:
                         self._smoothed_kpts_xy = None
 
@@ -1095,6 +1207,12 @@ class VideoThread(QThread):
                                      kpts_xy.copy() if kpts_xy is not None else None,
                                      kpts_conf.copy() if kpts_conf is not None else None))
                     self.update_progress.emit(idx + 1, total)
+
+                # 用户切回摄像头：丢弃已分析帧，直接返回空闲
+                if self._source_changed or not self.running:
+                    self._mode = "idle"
+                    self._stored_frames = []
+                    continue
 
                 cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
@@ -1191,6 +1309,7 @@ class VideoThread(QThread):
                         self.current_action = best_action
                         print(f"[DEBUG] 回退成功: {best_action} (count={best_count})")
 
+                del raw_data  # 释放阶段1帧缓存，只保留 _stored_frames 用于回放
                 self.processing_done.emit()
                 if self._stored_frames:
                     self._mode = "idle"
@@ -1322,6 +1441,12 @@ class UltimateFitnessApp(QMainWindow):
                 border-color: #0773c5;
             }
             QPushButton#fileBtn:hover { background-color: #0a95f5; }
+            QPushButton#cameraBtn {
+                background-color: #00b894;
+                color: white;
+                border-color: #00a381;
+            }
+            QPushButton#cameraBtn:hover { background-color: #00ceaa; }
             QProgressBar {
                 border: none;
                 border-radius: 6px;
@@ -1401,9 +1526,15 @@ class UltimateFitnessApp(QMainWindow):
         self.file_btn.setObjectName("fileBtn")
         self.file_btn.setToolTip("Ctrl+O 选择本地健身视频文件进行分析")
         self.file_btn.clicked.connect(self.select_video_file)
+        self.camera_btn = QPushButton("📷 切回摄像头")
+        self.camera_btn.setObjectName("cameraBtn")
+        self.camera_btn.setToolTip("切换回摄像头实时分析模式")
+        self.camera_btn.clicked.connect(self.switch_to_camera)
+        self.camera_btn.setVisible(False)
         btn_layout.addWidget(self.start_btn)
         btn_layout.addWidget(self.reset_btn)
         btn_layout.addWidget(self.file_btn)
+        btn_layout.addWidget(self.camera_btn)
 
         # 源指示（双击切回摄像头）
         self.source_label = QLabel("📷 当前源: 摄像头")
@@ -1518,12 +1649,30 @@ class UltimateFitnessApp(QMainWindow):
         self.rep_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.rep_table.verticalHeader().setVisible(False)
 
+        # 语音播报开关
+        self.voice_btn = QPushButton("🔊 语音播报：开")
+        self.voice_btn.setObjectName("voiceBtn")
+        self.voice_btn.setCheckable(True)
+        self.voice_btn.setChecked(True)
+        self.voice_btn.setFont(QFont("Microsoft YaHei", 10))
+        self.voice_btn.setStyleSheet("""
+            QPushButton#voiceBtn {
+                background-color: #00b894; color: white; border: none;
+                border-radius: 8px; padding: 10px; font-weight: bold;
+            }
+            QPushButton#voiceBtn:hover {
+                background-color: #00a381;
+            }
+        """)
+        self.voice_btn.clicked.connect(self.toggle_voice)
+
         # 装配右面板
         right_layout.addWidget(count_card)
         right_layout.addWidget(quality_card)
         right_layout.addWidget(sym_card)
         right_layout.addWidget(feedback_card, stretch=1)
         right_layout.addWidget(self.rep_table, stretch=2)
+        right_layout.addWidget(self.voice_btn)
         right_panel.setLayout(right_layout)
 
         main_layout.addWidget(left_panel, stretch=3)
@@ -1544,6 +1693,36 @@ class UltimateFitnessApp(QMainWindow):
         self.thread.processing_done.connect(self.on_processing_done)
         self.thread.video_ended.connect(self.on_video_ended)
         self.thread.start()
+
+        # ── 语音播报器 ──
+        self.announcer = VoiceAnnouncer()
+
+    def toggle_voice(self):
+        checked = self.voice_btn.isChecked()
+        self.announcer.enabled = checked
+        if checked:
+            self.voice_btn.setText("🔊 语音播报：开")
+            self.voice_btn.setStyleSheet("""
+                QPushButton#voiceBtn {
+                    background-color: #00b894; color: white; border: none;
+                    border-radius: 8px; padding: 10px; font-weight: bold;
+                }
+                QPushButton#voiceBtn:hover {
+                    background-color: #00a381;
+                }
+            """)
+        else:
+            self.announcer.reset_action()
+            self.voice_btn.setText("🔇 语音播报：关")
+            self.voice_btn.setStyleSheet("""
+                QPushButton#voiceBtn {
+                    background-color: #b2bec3; color: white; border: none;
+                    border-radius: 8px; padding: 10px; font-weight: bold;
+                }
+                QPushButton#voiceBtn:hover {
+                    background-color: #a0aeb5;
+                }
+            """)
 
     def toggle_monitoring(self):
         is_video = isinstance(self.thread.video_source, str)
@@ -1570,6 +1749,7 @@ class UltimateFitnessApp(QMainWindow):
         self.count_label.setText("0")
         self.feedback_label.setText("等待动作检测...")
         self.feedback_label.setStyleSheet("color: #636e72; border: none; padding: 8px;")
+        self.announcer.reset_action()
 
     def select_video_file(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -1586,9 +1766,11 @@ class UltimateFitnessApp(QMainWindow):
             self.count_label.setText("0")
             self.feedback_label.setText("等待动作检测...")
             self.feedback_label.setStyleSheet("color: #636e72; border: none; padding: 8px;")
+            self.announcer.reset_action()
             fname = file_path.split('/')[-1].split('\\')[-1]
             short_name = fname[:30] + "..." if len(fname) > 30 else fname
             self.source_label.setText(f"🎬 当前源: {short_name}")
+            self.camera_btn.setVisible(True)
             # 处理中，禁用按钮
             self.start_btn.setChecked(False)
             self.start_btn.setText("⏳ 处理中...")
@@ -1626,8 +1808,10 @@ class UltimateFitnessApp(QMainWindow):
         self.start_btn.setEnabled(True)
         self.thread.set_video_source(0)
         self.source_label.setText("📷 当前源: 摄像头")
+        self.camera_btn.setVisible(False)
         self.capture_progress.setVisible(False)
         self.action_label.setText("准备就绪...")
+        self.announcer.reset_action()
         self.status_bar.showMessage("就绪 | 模型: Deep Res-STGCN + YOLOv8n-Pose")
 
     def set_image(self, image):
@@ -1636,6 +1820,17 @@ class UltimateFitnessApp(QMainWindow):
 
     def set_text(self, text):
         self.action_label.setText(text)
+        # 语音：检测到动作识别时播报
+        if text.startswith("AI 实时识别: "):
+            action_part = text[len("AI 实时识别: "):]
+            action_name = action_part.split(" (")[0] if " (" in action_part else action_part
+            self.announcer.announce_action(action_name)
+        elif text.startswith("🎯 识别结果: "):
+            action_part = text[len("🎯 识别结果: "):]
+            action_name = action_part.split("，")[0] if "，" in action_part else action_part
+            self.announcer.announce_action(action_name)
+        elif "待机" in text or "等待" in text or "回放完毕" in text:
+            self.announcer.reset_action()
         # 摄像头模式：显示帧捕获进度 (N/100)
         if self.thread._mode == "camera":
             import re
@@ -1669,9 +1864,13 @@ class UltimateFitnessApp(QMainWindow):
         cnt = m.get("count", 0)
         self.count_label.setText(str(cnt))
 
-        # ── 2. 纠错反馈 ──
-        fb = m.get("feedback_msg", "")
+        # ── 语音: 严重错误时播报纠错提示 ──
         fb_level = m.get("feedback_level", "good")
+        fb = m.get("feedback_msg", "")
+        if fb_level == "correction" and fb:
+            self.announcer.announce_correction(fb)
+
+        # ── 2. 纠错反馈 ──
         if fb_level == "good":
             fb_bg, fb_fg = "#d4edda", "#155724"
         elif fb_level == "warning":
@@ -1714,6 +1913,8 @@ class UltimateFitnessApp(QMainWindow):
             if hist:
                 last = hist[-1]
                 q_val = last.get("quality", 0)
+                rep_num = last.get("rep", 0)
+                self.announcer.announce_rep(rep_num, q_val)
                 row = self.rep_table.rowCount()
                 self.rep_table.insertRow(row)
                 count_item = QTableWidgetItem(str(last.get("rep", row + 1)))
@@ -1740,6 +1941,7 @@ class UltimateFitnessApp(QMainWindow):
                 self.rep_table.scrollToBottom()
 
     def closeEvent(self, event):
+        self.announcer.shutdown()
         self.thread.stop()
         event.accept()
 
