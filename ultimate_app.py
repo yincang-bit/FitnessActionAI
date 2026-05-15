@@ -1888,6 +1888,7 @@ class UltimateFitnessApp(QMainWindow):
         if q >= 80:   bar_color = "#00b894"
         elif q >= 60: bar_color = "#fdcb6e"
         else:         bar_color = "#e17055"
+
         self.quality_bar.setValue(q)
         self.quality_bar.setFormat(f"{q}/100")
         self.quality_bar.setStyleSheet(

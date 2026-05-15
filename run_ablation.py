@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from torch.optim.lr_scheduler import StepLR
+from sklearn.metrics import average_precision_score
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -22,7 +23,7 @@ import matplotlib.pyplot as plt
 # ═══════ 配置 ═══════
 DATA_DIR    = "extracted_features"
 OUTPUT_DIR  = "outputs/ablation_study"
-EPOCHS      = 80
+EPOCHS      = 100
 BATCH_SIZE  = 32
 LR          = 0.001
 SEED        = 42
@@ -31,7 +32,7 @@ NUM_FRAMES  = 100
 NUM_JOINTS  = 17
 NUM_CHAN    = 3
 DEVICE      = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-CACHE_FILE  = os.path.join(OUTPUT_DIR, "ablation_results.npz")
+CACHE_FILE  = os.path.join(OUTPUT_DIR, "ablation_results_v2.npz")
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 plt.rcParams['font.sans-serif'] = ['SimHei', 'Microsoft YaHei', 'DejaVu Sans']
@@ -66,16 +67,11 @@ class AugmentedSkeletonDataset(Dataset):
         return data, self.y[idx]
 
     def _augment(self, data):
+        # 仅水平翻转
         if np.random.rand() < 0.5:
             data[0, :, :] = -data[0, :, :]
             left  = [5,7,9,11,13,15]; right = [6,8,10,12,14,16]
             data[:, :, left], data[:, :, right] = data[:, :, right].clone(), data[:, :, left].clone()
-        if np.random.rand() < 0.5:
-            noise = torch.randn_like(data[:2]) * 0.02
-            data[:2] += noise
-        if np.random.rand() < 0.5:
-            scale = 0.9 + np.random.rand() * 0.2
-            data[:2] *= scale
         return data
 
 def extract_source_id(filename):
@@ -154,7 +150,8 @@ class STGCN_Block(nn.Module):
         self.dropout = nn.Dropout(dropout)
     def forward(self, x):
         x = self.relu(self.bn1(torch.einsum('nctv,vw->nctw', self.gcn(x), self.A)))
-        return self.relu(self.bn2(self.dropout(self.tcn(x))))
+        x = self.tcn(x)
+        return self.dropout(self.relu(self.bn2(x)))
 
 # 残差 Block (有残差, 无自适应)
 class ResidualBlock(nn.Module):
@@ -176,8 +173,27 @@ class ResidualBlock(nn.Module):
     def forward(self, x):
         res = self.residual(x)
         x = self.relu(self.bn1(torch.einsum('nctv,vw->nctw', self.gcn(x), self.A)))
-        x = self.bn2(self.dropout(self.tcn(x)))
+        x = self.tcn(x)
+        x = self.dropout(self.relu(self.bn2(x)))
         return self.relu(x + res)
+
+# 自适应 Block (有自适应, 无残差)
+class AdaptiveBlock(nn.Module):
+    def __init__(self, in_c, out_c, A, dropout=0.5):
+        super().__init__()
+        self.A = nn.Parameter(A, requires_grad=False)
+        self.A_adapt = nn.Parameter(torch.zeros_like(A))
+        self.gcn = nn.Conv2d(in_c, out_c, kernel_size=1)
+        self.bn1 = nn.BatchNorm2d(out_c)
+        self.tcn = nn.Conv2d(out_c, out_c, kernel_size=(9,1), padding=(4,0))
+        self.bn2 = nn.BatchNorm2d(out_c)
+        self.relu = nn.ReLU()
+        self.dropout = nn.Dropout(dropout)
+    def forward(self, x):
+        A_eff = self.A + self.A_adapt
+        x = self.relu(self.bn1(torch.einsum('nctv,vw->nctw', self.gcn(x), A_eff)))
+        x = self.tcn(x)
+        return self.dropout(self.relu(self.bn2(x)))
 
 # 残差+自适应 Block
 class ResAdaptBlock(nn.Module):
@@ -201,10 +217,11 @@ class ResAdaptBlock(nn.Module):
         res = self.residual(x)
         A_eff = self.A + self.A_adapt
         x = self.relu(self.bn1(torch.einsum('nctv,vw->nctw', self.gcn(x), A_eff)))
-        x = self.bn2(self.dropout(self.tcn(x)))
+        x = self.tcn(x)
+        x = self.dropout(self.relu(self.bn2(x)))
         return self.relu(x + res)
 
-# ── 5 个模型配置 ──
+# ── 4 个模型配置 ──
 class Model1_BaseSTGCN(nn.Module):
     """配置1：基础 ST-GCN (2层, 无残差, 无自适应)"""
     def __init__(self):
@@ -218,21 +235,8 @@ class Model1_BaseSTGCN(nn.Module):
         x = F.avg_pool2d(x, x.size()[2:]).view(x.size(0), -1)
         return self.fc(x)
 
-class Model2_Residual(nn.Module):
-    """配置2：+残差连接 (2层, 残差, 无自适应)"""
-    def __init__(self):
-        super().__init__()
-        A = get_adjacency_matrix()
-        self.block1 = ResidualBlock(3, 64, A)
-        self.block2 = ResidualBlock(64, 128, A)
-        self.fc = nn.Linear(128, 4)
-    def forward(self, x):
-        x = self.block1(x); x = self.block2(x)
-        x = F.avg_pool2d(x, x.size()[2:]).view(x.size(0), -1)
-        return self.fc(x)
-
-class Model3_Adaptive(nn.Module):
-    """配置3：+自适应邻接 (2层, 残差, 自适应)"""
+class Model2_Adaptive(nn.Module):
+    """配置2：+自适应邻接 (2层, 残差+自适应)"""
     def __init__(self):
         super().__init__()
         A = get_adjacency_matrix()
@@ -244,32 +248,16 @@ class Model3_Adaptive(nn.Module):
         x = F.avg_pool2d(x, x.size()[2:]).view(x.size(0), -1)
         return self.fc(x)
 
-class Model4_Deep(nn.Module):
-    """配置4：+深层架构 (4层+时序降采样, 残差, 自适应, 无增强)"""
+class Model3_DeepRes(nn.Module):
+    """配置3 & 4 共用：+深层残差架构 (4层 3→64→128→256→256, 残差, 自适应)"""
     def __init__(self):
         super().__init__()
         A = get_adjacency_matrix()
-        self.block1 = ResAdaptBlock(3,   64,  A, stride=1, dropout=0.4)
-        self.block2 = ResAdaptBlock(64,  64,  A, stride=2, dropout=0.4)
-        self.block3 = ResAdaptBlock(64,  128, A, stride=1, dropout=0.4)
-        self.block4 = ResAdaptBlock(128, 128, A, stride=2, dropout=0.4)
-        self.fc = nn.Linear(128, 4)
-    def forward(self, x):
-        x = self.block1(x); x = self.block2(x)
-        x = self.block3(x); x = self.block4(x)
-        x = F.avg_pool2d(x, x.size()[2:]).view(x.size(0), -1)
-        return self.fc(x)
-
-class Model5_Full(nn.Module):
-    """配置5：Deep Res-STGCN (4层+残差+自适应+增强)"""
-    def __init__(self):
-        super().__init__()
-        A = get_adjacency_matrix()
-        self.block1 = ResAdaptBlock(3,   64,  A, stride=1, dropout=0.4)
-        self.block2 = ResAdaptBlock(64,  64,  A, stride=2, dropout=0.4)
-        self.block3 = ResAdaptBlock(64,  128, A, stride=1, dropout=0.4)
-        self.block4 = ResAdaptBlock(128, 128, A, stride=2, dropout=0.4)
-        self.fc = nn.Linear(128, 4)
+        self.block1 = ResAdaptBlock(3,   64,  A)
+        self.block2 = ResAdaptBlock(64,  128, A)
+        self.block3 = ResAdaptBlock(128, 256, A)
+        self.block4 = ResAdaptBlock(256, 256, A)
+        self.fc = nn.Linear(256, 4)
     def forward(self, x):
         x = self.block1(x); x = self.block2(x)
         x = self.block3(x); x = self.block4(x)
@@ -289,7 +277,7 @@ def train_model(model, model_name, train_loader, val_loader):
     model = model.to(DEVICE)
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=1e-4)
-    scheduler = StepLR(optimizer, step_size=30, gamma=0.5)
+    scheduler = StepLR(optimizer, step_size=35, gamma=0.5)
     best_val_acc, best_data = 0.0, None
     history = {'val_acc': []}
 
@@ -312,59 +300,90 @@ def train_model(model, model_name, train_loader, val_loader):
                 cur_pred.extend(out.argmax(1).cpu().tolist())
                 cur_scores.extend(F.softmax(out, dim=1).cpu().tolist())
         val_acc = 100 * np.mean(np.array(cur_true) == np.array(cur_pred))
+        scores_arr = np.array(cur_scores)
+        ap_list = []
+        for c in range(4):
+            y_bin = (np.array(cur_true) == c).astype(int)
+            if y_bin.sum() == 0:
+                ap_list.append(0.0)
+            else:
+                ap_list.append(average_precision_score(y_bin, scores_arr[:, c]))
+        val_map = 100 * np.mean(ap_list)
+        # macro recall
+        yt = np.array(cur_true); yp = np.array(cur_pred)
+        rec_list = []
+        for c in range(4):
+            mask = (yt == c)
+            if mask.sum() == 0:
+                rec_list.append(0.0)
+            else:
+                rec_list.append((yp[mask] == c).mean())
+        val_rec = 100 * np.mean(rec_list)
         history['val_acc'].append(val_acc)
+        history.setdefault('val_map', []).append(val_map)
         if val_acc > best_val_acc:
             best_val_acc = val_acc
             best_data = {
-                'y_true': np.array(cur_true),
-                'y_pred': np.array(cur_pred),
+                'y_true': yt,
+                'y_pred': yp,
                 'y_scores': np.array(cur_scores),
+                'val_map': val_map,
+                'val_rec': val_rec,
             }
         if (epoch+1) % 20 == 0:
-            print(f"  Epoch {epoch+1:3d}  ValAcc: {val_acc:.2f}%")
-    print(f"  Best ValAcc: {best_val_acc:.2f}%")
+            print(f"  Epoch {epoch+1:3d}  ValAcc: {val_acc:.2f}%  mAP: {val_map:.2f}%")
+    print(f"  Best ValAcc: {best_val_acc:.2f}%  mAP: {best_data['val_map']:.2f}%")
     return best_val_acc, best_data, history
 
 
 # ═══════ 绘图 ═══════
 def plot_ablation(results_dict):
-    """柱状图：5配置准确率逐步提升，红箭头标注增量"""
-    configs = ['基础ST-GCN\n(2层)', '+残差连接', '+自适应\n邻接', '+深层架构\n(4层)', 'Deep\nRes-STGCN\n(+增强)']
-    names   = ['基础ST-GCN', '+残差连接', '+自适应邻接', '+深层架构', 'Deep Res-STGCN']
-    values  = [results_dict[n] for n in names]
+    """减模块消融：分组柱状图（Acc + Recall + mAP）"""
+    names = ['Deep Res-STGCN', '+深层残差架构', '+自适应邻接', '基础ST-GCN']
+    labels = ['Deep\nRes-STGCN', '- 数据增强\n(深层残差架构)', '- 深层残差\n(自适应邻接)', '- 自适应邻接\n(基础ST-GCN)']
+    acc_vals  = [results_dict[n]['acc'] for n in names]
+    rec_vals  = [results_dict[n]['rec'] for n in names]
+    map_vals  = [results_dict[n]['map'] for n in names]
 
-    # 蓝色渐变（由浅到深）
-    blues = ['#93C5FD', '#60A5FA', '#3B82F6', '#2563EB', '#1D4ED8']
+    x = np.arange(len(names))
+    width = 0.25
 
-    fig, ax = plt.subplots(figsize=(12, 7))
-    fig.suptitle('消融实验：各项改进对验证准确率的贡献', fontsize=15, fontweight='bold', y=0.97)
+    fig, ax = plt.subplots(figsize=(14, 8))
+    fig.suptitle('消融实验：逐模块贡献验证', fontsize=18, fontweight='bold', y=0.97)
 
-    bars = ax.bar(configs, values, color=blues, edgecolor='white', width=0.55, alpha=0.92)
+    b1 = ax.bar(x - width, acc_vals, width, color='#3B82F6', edgecolor='white', label='Accuracy (%)')
+    b2 = ax.bar(x,         rec_vals, width, color='#10B981', edgecolor='white', label='Recall (%)')
+    b3 = ax.bar(x + width, map_vals, width, color='#F59E0B', edgecolor='white', label='mAP (%)')
 
     # 柱顶标数值
-    for bar, val in zip(bars, values):
-        ax.text(bar.get_x() + bar.get_width()/2, bar.get_height() + 0.3,
-                f'{val:.2f}%', ha='center', va='bottom', fontsize=12, fontweight='bold')
+    for bars in [b1, b2, b3]:
+        for bar in bars:
+            h = bar.get_height()
+            ax.text(bar.get_x() + bar.get_width()/2, h + 0.3,
+                    f'{h:.1f}', ha='center', va='bottom', fontsize=9, fontweight='bold')
 
-    # 红箭头标注增量
-    for i in range(1, len(values)):
-        delta = values[i] - values[i-1]
-        mid_x = (bars[i-1].get_x() + bars[i-1].get_width()/2 + bars[i].get_x() + bars[i].get_width()/2) / 2
-        y_top = max(values[i-1], values[i]) + 1.5
-        ax.annotate('', xy=(bars[i].get_x() + bars[i].get_width()/2, values[i] + 0.3),
-                    xytext=(bars[i-1].get_x() + bars[i-1].get_width()/2, values[i-1] + 0.3),
+    # 红箭头标注 mAP 下降（减模块消融）
+    for i in range(1, len(map_vals)):
+        delta = map_vals[i] - map_vals[i-1]
+        ax.annotate('', xy=(x[i] + width, map_vals[i] + 1.5),
+                    xytext=(x[i-1] + width, map_vals[i-1] + 1.5),
                     arrowprops=dict(arrowstyle='->', color='#DC2626', lw=2.5, connectionstyle='arc3,rad=0.3'))
-        ax.text(mid_x, y_top, f'+{delta:.2f}%', ha='center', fontsize=11,
+        mid_x = (x[i-1] + x[i]) / 2 + width
+        ax.text(mid_x, max(map_vals[i-1], map_vals[i]) + 2.5,
+                f'{delta:+.2f}%', ha='center', fontsize=13,
                 color='#DC2626', fontweight='bold',
                 bbox=dict(boxstyle='round,pad=0.2', facecolor='#FEF2F2', edgecolor='#FCA5A5', alpha=0.9))
 
-    ax.set_ylabel('验证准确率 (%)', fontsize=12)
-    ax.set_ylim(min(values) - 3, max(values) + 5)
+    ax.set_ylabel('百分比 (%)', fontsize=14)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=12)
+    ax.legend(loc='upper right', fontsize=12)
+    ax.set_ylim(min(min(acc_vals), min(rec_vals), min(map_vals)) - 3,
+                max(max(acc_vals), max(rec_vals), max(map_vals)) + 6)
     ax.grid(axis='y', linestyle='--', alpha=0.3)
-    ax.tick_params(axis='x', labelsize=9)
 
     plt.tight_layout(pad=1.5)
-    out = os.path.join(OUTPUT_DIR, 'ablation_bar_chart.png')
+    out = os.path.join(OUTPUT_DIR, 'ablation_bar_chart_v2.png')
     plt.savefig(out, dpi=200, bbox_inches='tight', facecolor='white')
     plt.close()
     print(f'\n[SAVED] {out}')
@@ -391,14 +410,13 @@ def main():
 
     val_loader_noaug = DataLoader(SkeletonDataset(X_val, y_val), batch_size=BATCH_SIZE, shuffle=False)
 
-    results = {}
+    results = {}  # name -> {'acc': _, 'map': _}
     all_data = {}
     specs = [
-        ('基础ST-GCN',    Model1_BaseSTGCN, False),
-        ('+残差连接',     Model2_Residual,   False),
-        ('+自适应邻接',   Model3_Adaptive,   False),
-        ('+深层架构',     Model4_Deep,       False),
-        ('Deep Res-STGCN', Model5_Full,      True),
+        ('基础ST-GCN',      Model1_BaseSTGCN, False),
+        ('+自适应邻接',     Model2_Adaptive,  False),
+        ('+深层残差架构',   Model3_DeepRes,   False),
+        ('Deep Res-STGCN',  Model3_DeepRes,   True),
     ]
 
     for name, model_cls, use_aug in specs:
@@ -406,12 +424,14 @@ def main():
         train_loader = DataLoader(ds_cls(X_tr, y_tr), batch_size=BATCH_SIZE, shuffle=True)
         model = model_cls()
         acc, data, history = train_model(model, name, train_loader, val_loader_noaug)
-        results[name] = acc
+        results[name] = {'acc': acc, 'map': data['val_map'], 'rec': data['val_rec']}
         all_data[name] = {
             'y_true': data['y_true'],
             'y_pred': data['y_pred'],
             'y_scores': data['y_scores'],
             'best_acc': acc,
+            'best_map': data['val_map'],
+            'best_rec': data['val_rec'],
             'history': history,
             'params': count_params(model),
         }
@@ -425,30 +445,50 @@ def main():
 
     plot_ablation(results)
 
-    # 汇总文件
-    summary = os.path.join(OUTPUT_DIR, 'ablation_summary.txt')
+    # ── 汇总文件 + 表格（减模块消融）──
+    names = ['Deep Res-STGCN', '+深层残差架构', '+自适应邻接', '基础ST-GCN']
+    comps = {
+        'Deep Res-STGCN':    [True,  True,  True],
+        '+深层残差架构':     [True,  True,  False],
+        '+自适应邻接':       [True,  False, False],
+        '基础ST-GCN':        [False, False, False],
+    }
+    col_names = ['自适应', '深层残差', '增强']
+    summary = os.path.join(OUTPUT_DIR, 'ablation_summary_v2.txt')
     with open(summary, 'w', encoding='utf-8') as f:
-        f.write("消融实验结果\n")
-        f.write(f"{'═'*50}\n")
+        f.write("消融实验结果（减模块）\n")
         f.write(f"设备: {DEVICE}  |  Epochs: {EPOCHS}  |  Seed: {SEED}\n\n")
-        prev_name = None
-        for name in ['基础ST-GCN', '+残差连接', '+自适应邻接', '+深层架构', 'Deep Res-STGCN']:
-            acc = results[name]
-            if prev_name:
-                delta = acc - results[prev_name]
-                f.write(f"{name}: {acc:.2f}%  (Δ={delta:+.2f}%)\n")
-            else:
-                f.write(f"{name}: {acc:.2f}%\n")
-            prev_name = name
-        f.write(f"\n累计提升: {results['Deep Res-STGCN'] - results['基础ST-GCN']:+.2f}%\n")
+        header = f"{'配置':<18} {col_names[0]:<6} {col_names[1]:<8} {col_names[2]:<6} {'Acc%':<8} {'Rec%':<8} {'mAP%':<8} {'ΔmAP':<8}"
+        sep = "-" * 76
+        f.write(header + "\n")
+        f.write(sep + "\n")
+        prev_map = None
+        for name in names:
+            marks = ['   O' if c else '   -' for c in comps[name]]
+            acc_v = results[name]['acc']
+            rec_v = results[name]['rec']
+            map_v = results[name]['map']
+            delta_s = f"{(map_v - prev_map):+.2f}" if prev_map else "-"
+            f.write(f"{name:<18}{marks[0]:<6}{marks[1]:<8}{marks[2]:<6}{acc_v:<8.2f}{rec_v:<8.2f}{map_v:<8.2f}{delta_s:<8}\n")
+            prev_map = map_v
+        f.write(sep + "\n")
+        f.write(f"mAP 累计下降: {(results[names[-1]]['map'] - results[names[0]]['map']):+.2f}%\n")
     print(f'[SAVED] {summary}')
-    print("\n消融实验结果汇总:")
+
+    print("\n消融实验结果汇总（减模块）:")
+    print(f"{'配置':<18} {col_names[0]:<6} {col_names[1]:<8} {col_names[2]:<6} {'Acc%':<8} {'Rec%':<8} {'mAP%':<8} {'ΔmAP':<8}")
+    print("-" * 76)
     prev = None
-    for name in ['基础ST-GCN', '+残差连接', '+自适应邻接', '+深层架构', 'Deep Res-STGCN']:
-        delta = f"  (Δ={results[name] - prev:+.2f}%)" if prev else ""
-        print(f"  {name}: {results[name]:.2f}%{delta}")
-        prev = results[name]
+    for name in names:
+        marks = ['   O' if c else '   -' for c in comps[name]]
+        acc_v = results[name]['acc']
+        rec_v = results[name]['rec']
+        map_v = results[name]['map']
+        delta_s = f"{(map_v - prev):+.2f}" if prev else "-"
+        print(f"{name:<18}{marks[0]:<6}{marks[1]:<8}{marks[2]:<6}{acc_v:<8.2f}{rec_v:<8.2f}{map_v:<8.2f}{delta_s:<8}")
+        prev = map_v
 
 
 if __name__ == "__main__":
     main()
+
