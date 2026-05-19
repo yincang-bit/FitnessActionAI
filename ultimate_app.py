@@ -35,8 +35,6 @@ class ExerciseMetrics:
     feedback_level: str = "good"    # "good" / "warning" / "correction"
     rep_just_completed: bool = False
     rep_history: list = field(default_factory=list)     # [{rep,quality,issues},...]
-
-
 # ==========================================
 # 2. 语音播报模块
 # ==========================================
@@ -874,6 +872,8 @@ class VideoThread(QThread):
         super().__init__()
         self.running = True
         self.is_monitoring = False
+
+
         self.video_source = 0
         self.source_fps = 30
 

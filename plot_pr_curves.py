@@ -4,7 +4,7 @@
 
 可独立运行，也可接在 compare_baselines.py 训练完成后调用 plot_pr_curves(results)
 """
-import os, sys
+import os
 import numpy as np
 import torch
 import torch.nn as nn
@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from torch.optim.lr_scheduler import StepLR
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import precision_recall_curve, average_precision_score, confusion_matrix
+from sklearn.metrics import precision_recall_curve, average_precision_score, confusion_matrix, classification_report
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt
 # 配置（与 compare_baselines.py 一致）
 # ═══════════════════════════════════════════
 DATA_DIR       = "extracted_features"
-OUTPUT_DIR     = "outputs/comparison_results_v5_noMLP"
+OUTPUT_DIR     = "outputs/comparison_pr_curves"
 CACHE_FILE     = os.path.join(OUTPUT_DIR, "pr_curve_data.npz")
 EPOCHS         = 80
 BATCH_SIZE     = 32
@@ -153,7 +153,7 @@ class ResSTGCN_Block(nn.Module):
         res = self.residual(x)
         A_eff = self.A + self.A_adapt
         x = self.relu(self.bn1(torch.einsum('nctv,vw->nctw', self.gcn(x), A_eff)))
-        x = self.bn2(self.dropout(self.tcn(x)))
+        x = self.dropout(self.relu(self.bn2(self.tcn(x))))
         return self.relu(x + res)
 
 class STGCN_Block(nn.Module):
@@ -168,7 +168,7 @@ class STGCN_Block(nn.Module):
         self.dropout = nn.Dropout(0.5)
     def forward(self, x):
         x = self.relu(self.bn1(torch.einsum('nctv,vw->nctw', self.gcn(x), self.A)))
-        return self.relu(self.bn2(self.dropout(self.tcn(x))))
+        return self.relu(self.dropout(self.relu(self.bn2(self.tcn(x)))))
 
 class DeepResSTGCN(nn.Module):
     def __init__(self, num_classes=4):
@@ -200,7 +200,6 @@ class STGCN(nn.Module):
 class LSTM_Net(nn.Module):
     def __init__(self, num_classes=4, hidden_size=128, num_layers=2):
         super().__init__()
-
         self.lstm = nn.LSTM(51, hidden_size, num_layers, batch_first=True, dropout=0.5)
         self.fc = nn.Linear(hidden_size, num_classes)
     def forward(self, x):
@@ -279,7 +278,7 @@ def plot_pr_curves(all_data):
     """
     model_names = ['Deep Res-STGCN', 'ST-GCN', 'LSTM', 'CNN']
     fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-    fig.suptitle('四种模型各类别 Precision-Recall 曲线对比', fontsize=15, fontweight='bold', y=0.98)
+    fig.suptitle('四种模型各类别 Precision-Recall 曲线对比', fontsize=18, fontweight='bold', y=0.98)
 
     for cls_idx, cls_name in enumerate(CLASSES_CN):
         row, col = divmod(cls_idx, 2)
@@ -303,11 +302,11 @@ def plot_pr_curves(all_data):
                     label=f'{model_name}  AP={ap:.3f}')
 
         ax.set_xlim(0, 1); ax.set_ylim(0, 1.02)
-        ax.set_xlabel('召回率 Recall', fontsize=11)
-        ax.set_ylabel('精确率 Precision', fontsize=11)
-        ax.set_title(cls_name, fontsize=13, fontweight='bold')
+        ax.set_xlabel('召回率 Recall', fontsize=14)
+        ax.set_ylabel('精确率 Precision', fontsize=14)
+        ax.set_title(cls_name, fontsize=16, fontweight='bold')
         ax.grid(True, linestyle='--', alpha=0.4)
-        ax.legend(fontsize=8.5, loc='lower left')
+        ax.legend(fontsize=11, loc='lower left')
 
     plt.tight_layout(pad=2)
     out_path = os.path.join(OUTPUT_DIR, '5_pr_curves_comparison.png')
@@ -329,17 +328,17 @@ def plot_confusion_matrix(y_true, y_scores):
     im = ax.imshow(cm, cmap='Blues', vmin=0, vmax=1)
 
     labels_cn = ['深蹲', '俯卧撑', '引体向上', '仰卧起坐']
-    ax.set_xticks(range(4)); ax.set_xticklabels(labels_cn, fontsize=12)
-    ax.set_yticks(range(4)); ax.set_yticklabels(labels_cn, fontsize=12)
-    ax.set_xlabel('预测标签 (Predicted)', fontsize=12)
-    ax.set_ylabel('真实标签 (True)', fontsize=12)
-    ax.set_title('Deep Res-STGCN 混淆矩阵', fontsize=14, fontweight='bold')
+    ax.set_xticks(range(4)); ax.set_xticklabels(labels_cn, fontsize=14)
+    ax.set_yticks(range(4)); ax.set_yticklabels(labels_cn, fontsize=14)
+    ax.set_xlabel('预测标签 (Predicted)', fontsize=14)
+    ax.set_ylabel('真实标签 (True)', fontsize=14)
+    ax.set_title('Deep Res-STGCN 混淆矩阵', fontsize=16, fontweight='bold')
 
     # 标注数值
     for i in range(4):
         for j in range(4):
             ax.text(j, i, f'{cm[i, j]:.2f}', ha='center', va='center',
-                    fontsize=16, fontweight='bold',
+                    fontsize=18, fontweight='bold',
                     color='white' if cm[i, j] > 0.5 else '#334155')
 
     plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
@@ -358,19 +357,20 @@ def main():
     # 检查缓存
     if os.path.exists(CACHE_FILE):
         print(f"加载缓存预测数据: {CACHE_FILE}")
-        cached = np.load(CACHE_FILE, allow_pickle=True)
+        cached = np.load(CACHE_FILE)
         all_data = {}
-        for key in cached.keys():
-            all_data[key] = {
-                'y_true': cached[key].item()['y_true'],
-                'y_pred': cached[key].item()['y_pred'],
-                'y_scores': cached[key].item()['y_scores'],
-                'best_acc': cached[key].item().get('best_acc', 0),
+        model_names = ['Deep Res-STGCN', 'ST-GCN', 'LSTM', 'CNN']
+        for name in model_names:
+            all_data[name] = {
+                'y_true': cached[f'{name}_y_true'],
+                'y_pred': cached[f'{name}_y_pred'],
+                'y_scores': cached[f'{name}_y_scores'],
+                'best_acc': cached[f'{name}_best_acc'].item(),
             }
     else:
         print("加载数据...")
         X, y, files, sources = load_data()
-        train_idx, val_idx = split_by_source(sources, y, test_size=0.2, seed=SEED)
+        train_idx, val_idx = split_by_source(sources, y, test_size=0.3, seed=SEED)
         X_tr, X_val = X[train_idx], X[val_idx]
         y_tr, y_val = y[train_idx], y[val_idx]
 
@@ -397,10 +397,13 @@ def main():
                 'y_true': y_true, 'y_pred': y_pred,
                 'y_scores': y_scores, 'best_acc': acc,
             }
-            cache_dict[name] = all_data[name]
+            cache_dict[f'{name}_y_true'] = y_true
+            cache_dict[f'{name}_y_scores'] = y_scores
+            cache_dict[f'{name}_y_pred'] = y_pred
+            cache_dict[f'{name}_best_acc'] = acc
             print(f"  [{name}] Acc={acc:.2f}% | y_true={len(y_true)} | y_scores shape={y_scores.shape}")
 
-        # 缓存：包含全部中间结果
+        # 缓存：扁平的 numpy 数组
         np.savez(CACHE_FILE, **cache_dict)
         print(f"缓存预测数据至: {CACHE_FILE}")
 
@@ -421,7 +424,6 @@ def main():
         for name, d in all_data.items():
             f.write(f"\n{name}:\n")
             f.write(f"  准确率: {d['best_acc']:.2f}%\n")
-            from sklearn.metrics import classification_report
             f.write(classification_report(d['y_true'], d['y_pred'],
                     target_names=CLASSES, digits=4, zero_division=0))
     print(f'[SAVED] {summary_path}')
